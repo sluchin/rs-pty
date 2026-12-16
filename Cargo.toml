@@ -1,0 +1,22 @@
+[package]
+name = "rs-pty"
+version = "0.1.0"
+description = "A pseudo terminal (PTY) session and shell selection, shared by rs-terminal and rs-editor"
+authors = ["Tetsuya Higashi"]
+edition = "2021"
+license = "GPL-3.0-or-later"
+
+[features]
+# ShellChoice に specta::Type を付ける (tauri-specta で TypeScript の型を作るアプリが使う)
+specta = ["dep:specta"]
+
+[dependencies]
+portable-pty = "0.9"
+serde = { version = "1", features = ["derive"] }
+specta = { version = "=2.0.0-rc.26", features = ["derive"], optional = true }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tarpaulin_include)'] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
