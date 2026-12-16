@@ -3,6 +3,7 @@
 use super::*;
 
 /// プログラムと引数から, 環境変数を足さないシェルを作ります.
+#[cfg(unix)]
 fn shell(program: &str, args: &[&str]) -> Shell {
     Shell {
         program: program.to_string(),
@@ -10,10 +11,13 @@ fn shell(program: &str, args: &[&str]) -> Shell {
         env: Vec::new(),
     }
 }
+#[cfg(unix)]
 use std::sync::mpsc;
+#[cfg(unix)]
 use std::time::Duration;
 
 /// 出力と終了を, チャネルで受け取れる疑似端末を起動します.
+#[cfg(unix)]
 fn spawn_collecting(
     program: &str,
     args: &[&str],
@@ -37,6 +41,7 @@ fn spawn_collecting(
 }
 
 /// `needle` を含むまで出力を集めます. 時間内に現れなければ, それまでの出力で失敗します.
+#[cfg(unix)]
 fn wait_for(rx: &mpsc::Receiver<String>, needle: &str) -> String {
     let mut all = String::new();
     while !all.contains(needle) {
@@ -214,4 +219,12 @@ fn test_spawn_passes_the_extra_environment() {
     )
     .expect("spawn");
     wait_for(&out_rx, "from-env");
+}
+
+#[test]
+fn test_describe_adds_what_failed_to_the_reason() {
+    assert_eq!(
+        describe("入力を書けない")("broken pipe"),
+        "入力を書けない: broken pipe"
+    );
 }

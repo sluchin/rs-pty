@@ -15,6 +15,19 @@ use crate::shell::Shell;
 /// 1 回の読み取りで受け取る最大のバイト数.
 const READ_BUFFER_BYTES: usize = 4096;
 
+/// 失敗の理由に、何に失敗したかを添える関数を返します (`map_err` に渡す).
+///
+/// # Arguments
+///
+/// * `what` - 失敗したこと.
+///
+/// # Returns
+///
+/// `"<what>: <理由>"` の文字列にする関数.
+fn describe<E: std::fmt::Display>(what: &'static str) -> impl Fn(E) -> String {
+    move |e| format!("{what}: {e}")
+}
+
 /// 起動するシェルの既定値を返します.
 ///
 /// 環境変数 `SHELL` (Windows では `COMSPEC`) があればその値, 無ければ `/bin/sh` (Windows では `cmd.exe`).
@@ -144,7 +157,7 @@ impl PtySession {
                 pixel_width: 0,
                 pixel_height: 0,
             })
-            .map_err(|e| format!("疑似端末を作れない: {e}"))?;
+            .map_err(describe("疑似端末を作れない"))?;
         let program = &shell.program;
         let mut command = CommandBuilder::new(program);
         command.args(&shell.args);
@@ -165,11 +178,11 @@ impl PtySession {
         let mut reader = pair
             .master
             .try_clone_reader()
-            .map_err(|e| format!("出力を読めない: {e}"))?;
+            .map_err(describe("出力を読めない"))?;
         let writer = pair
             .master
             .take_writer()
-            .map_err(|e| format!("入力を書けない: {e}"))?;
+            .map_err(describe("入力を書けない"))?;
         // 終了の知らせは, 読み取りの終わりと, プロセスの終了の, 早いほうで 1 回だけ出す.
         // Windows (ConPTY) は, プロセスが終わっても, 疑似端末を閉じるまで読み取りが終わらないので, プロセスの終了も待つ.
         let on_exit = Arc::new(Mutex::new(Some(on_exit)));
@@ -214,7 +227,7 @@ impl PtySession {
         self.writer
             .write_all(data.as_bytes())
             .and_then(|()| self.writer.flush())
-            .map_err(|e| format!("入力を書けない: {e}"))
+            .map_err(describe("入力を書けない"))
     }
 
     /// 疑似端末の大きさを変えます.
@@ -235,7 +248,7 @@ impl PtySession {
                 pixel_width: 0,
                 pixel_height: 0,
             })
-            .map_err(|e| format!("大きさを変えられない: {e}"))
+            .map_err(describe("大きさを変えられない"))
     }
 
     /// 疑似端末の中のプロセスを終了します. すでに終了していても, エラーにしません.
