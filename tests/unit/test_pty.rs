@@ -148,7 +148,7 @@ fn test_write_resize_and_kill() {
     exit_rx
         .recv_timeout(Duration::from_secs(10))
         .expect("kill のあとに終了が通知される");
-    // 終了済みのプロセスへの kill も、失敗にしない
+    // 終了済みのプロセスへの kill も, 失敗にしない
     session.kill();
 }
 

@@ -15,7 +15,7 @@ use crate::shell::Shell;
 /// 1 回の読み取りで受け取る最大のバイト数.
 const READ_BUFFER_BYTES: usize = 4096;
 
-/// 失敗の理由に、何に失敗したかを添える関数を返します (`map_err` に渡す).
+/// 失敗の理由に, 何に失敗したかを添える関数を返します (`map_err` に渡す).
 ///
 /// # Arguments
 ///
