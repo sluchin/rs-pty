@@ -175,9 +175,10 @@ fn test_resolve_mingw_alias_picks_the_first_found() {
 #[test]
 fn test_resolve_fails_when_the_named_shell_is_not_found() {
     let error = resolve(Some("ucrt64"), &[], &all(), "x").unwrap_err();
+    let message = error.to_string();
     assert!(
-        error.contains("ucrt64") && error.contains("msys2"),
-        "{error}"
+        message.contains("ucrt64") && message.contains("msys2"),
+        "{message}"
     );
     assert!(resolve(Some("mingw"), &[], &[], "x").is_err());
 }

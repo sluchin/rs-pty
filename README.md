@@ -4,8 +4,18 @@
 
 ## 内容
 
-- `pty`: 疑似端末の起動、入力、サイズの変更、終了。出力と終了は、呼び出し側が渡す関数で受け取る。ID ごとの管理 (`PtyState`) を含む。
+- `pty`: 疑似端末の起動、入力、サイズの変更、終了。出力と終了は、呼び出し側が渡す関数で受け取る。ID ごとの管理 (`PtyState`) を含む。Linux と macOS は `libc` で、Windows は `portable-pty` で実装する。
+- `error`: 失敗の型。
 - `shell`: 起動するシェルの決定。Windows では、MinGW / MSYS2 / Git Bash の bash を見つけて使える。
+
+## 失敗の扱い
+
+失敗は `error::PtyError` で返す。種類が「何に失敗したか」を、`error::Cause` が理由を表す。
+
+- `Cause::Os` は OS のエラー番号 (Unix の `errno`、Windows の `GetLastError` の値)。表示すると、OS の文になる。OS の言語で出すには、アプリで `setlocale` を呼ぶ。
+- `Cause::Other` は、番号が分からないときの、下の層が返した文。Windows では、`portable-pty` が多くの失敗を文にする。
+
+`PtyError` を表示すると英語の文になる。ほかの言語の文は、種類で場合分けして、呼び出し側が作る。
 
 ## 使い方
 

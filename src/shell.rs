@@ -17,6 +17,8 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::error::PtyError;
+
 /// `shell` に書ける, MinGW 系のシェルの名前 (`mingw` は, 見つかったものから選ぶ別名).
 pub const MINGW_NAMES: [&str; 6] = [
     "mingw",
@@ -149,13 +151,13 @@ pub fn detect_mingw_shells() -> Vec<MingwShell> {
 ///
 /// # Returns
 ///
-/// 起動するシェル. MinGW 系の名前なのに, 見つからなければ, [`Err`] (理由の文字列).
+/// 起動するシェル. MinGW 系の名前なのに, 見つからなければ, [`PtyError::ShellNotFound`].
 pub fn resolve(
     shell: Option<&str>,
     shell_args: &[String],
     detected: &[MingwShell],
     default_shell: &str,
-) -> Result<Shell, String> {
+) -> Result<Shell, PtyError> {
     let Some(name) = shell else {
         return Ok(plain(default_shell, shell_args));
     };
@@ -170,9 +172,12 @@ pub fn resolve(
     } else {
         detected.iter().find(|shell| shell.name == lower)
     };
-    let found = found.ok_or_else(|| {
-        let names: Vec<&str> = detected.iter().map(|shell| shell.name).collect();
-        format!("The shell {name:?} was not found. Found: {names:?}")
+    let found = found.ok_or_else(|| PtyError::ShellNotFound {
+        name: name.to_string(),
+        found: detected
+            .iter()
+            .map(|shell| shell.name.to_string())
+            .collect(),
     })?;
     let args = if shell_args.is_empty() {
         vec!["--login".to_string(), "-i".to_string()]

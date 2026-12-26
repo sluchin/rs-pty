@@ -123,18 +123,66 @@ fn test_spawn_starts_in_the_given_directory() {
     wait_for(&out_rx, dir.to_str().expect("utf-8 path"));
 }
 
+/// 起動の失敗を返します.
+#[cfg(unix)]
+fn spawn_error(program: &str) -> PtyError {
+    PtySession::spawn(&shell(program, &[]), None, 24, 80, |_| {}, || {})
+        .err()
+        .expect("起動に失敗する")
+}
+
 #[cfg(unix)]
 #[test]
-fn test_spawn_unknown_program_fails() {
-    let result = PtySession::spawn(
-        &shell("/nonexistent/rsterminal-test", &[]),
-        None,
+fn test_spawn_failures_carry_the_os_error_number() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let file = dir.path().join("not-executable");
+    std::fs::write(&file, "").expect("write");
+    let cases = [
+        ("/nonexistent/rsterminal-test", libc::ENOENT),
+        (file.to_str().expect("utf-8 path"), libc::EACCES),
+    ];
+    for (program, code) in cases {
+        let expected = PtyError::Spawn {
+            program: program.to_string(),
+            cause: Cause::Os(code),
+        };
+        assert_eq!(spawn_error(program), expected);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_spawn_passes_the_environment() {
+    let (out_tx, out_rx) = mpsc::channel();
+    let mut shell = shell("/bin/sh", &["-c", "echo \"$TERM/$RSPTY_TEST\""]);
+    shell.env = vec![("RSPTY_TEST".to_string(), "value".to_string())];
+    let _session = PtySession::spawn(
+        &shell,
+        Some(Path::new("/nonexistent")),
         24,
         80,
-        |_| {},
+        move |text| {
+            let _ = out_tx.send(text);
+        },
         || {},
-    );
-    assert!(result.is_err());
+    )
+    .expect("spawn");
+    wait_for(&out_rx, "xterm-256color/value");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_resize_changes_the_size_and_drop_ends_the_process() {
+    let (session, out_rx, exit_rx) =
+        spawn_collecting("/bin/sh", &["-c", "read line; stty size; read line"]);
+    session.resize(40, 100).expect("resize");
+    let mut session = session;
+    session.write("\n").expect("write");
+    wait_for(&out_rx, "40 100");
+    drop(session);
+    exit_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("手放したあとに終了が通知される");
 }
 
 #[cfg(unix)]
@@ -219,12 +267,4 @@ fn test_spawn_passes_the_extra_environment() {
     )
     .expect("spawn");
     wait_for(&out_rx, "from-env");
-}
-
-#[test]
-fn test_describe_adds_what_failed_to_the_reason() {
-    assert_eq!(
-        describe("入力を書けない")("broken pipe"),
-        "入力を書けない: broken pipe"
-    );
 }

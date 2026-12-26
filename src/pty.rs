@@ -8,24 +8,35 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use portable_pty::{native_pty_system, ChildKiller, CommandBuilder, MasterPty, PtySize};
+#[cfg(windows)]
+use crate::portable as backend;
+#[cfg(unix)]
+use crate::unix as backend;
 
+use crate::error::{Cause, PtyError};
 use crate::shell::Shell;
 
 /// 1 回の読み取りで受け取る最大のバイト数.
 const READ_BUFFER_BYTES: usize = 4096;
 
-/// 失敗の理由に, 何に失敗したかを添える関数を返します (`map_err` に渡す).
-///
-/// # Arguments
-///
-/// * `what` - 失敗したこと.
-///
-/// # Returns
-///
-/// `"<what>: <理由>"` の文字列にする関数.
-fn describe<E: std::fmt::Display>(what: &'static str) -> impl Fn(E) -> String {
-    move |e| format!("{what}: {e}")
+/// OS ごとの疑似端末の, 本体側の操作.
+pub(crate) trait Control: Send {
+    /// 大きさを変えます.
+    fn resize(&self, rows: u16, cols: u16) -> Result<(), Cause>;
+    /// 中のプロセスを終了します. すでに終了していても, 何もしません.
+    fn kill(&mut self);
+}
+
+/// OS ごとの処理が作った, 起動済みの疑似端末.
+pub(crate) struct Opened {
+    /// 本体側の操作.
+    pub(crate) control: Box<dyn Control>,
+    /// 出力の読み取り側.
+    pub(crate) reader: Box<dyn Read + Send>,
+    /// 入力の書き込み側.
+    pub(crate) writer: Box<dyn Write + Send>,
+    /// プロセスの終了を待つ処理.
+    pub(crate) wait: Box<dyn FnOnce() + Send>,
 }
 
 /// 起動するシェルの既定値を返します.
@@ -113,12 +124,10 @@ fn notify_exit<E: FnOnce()>(on_exit: &Mutex<Option<E>>) {
 
 /// 起動した 1 つの疑似端末 (と, その中で動くプロセス).
 pub struct PtySession {
-    /// 疑似端末の本体側. サイズ変更に使う.
-    master: Box<dyn MasterPty + Send>,
+    /// 本体側の操作 (大きさの変更と, 終了).
+    control: Box<dyn Control>,
     /// 疑似端末への書き込み側.
     writer: Box<dyn Write + Send>,
-    /// 疑似端末の中で動くプロセスを終了させるもの (プロセスの終了の待ち受けは, 別のスレッドが持つ).
-    killer: Box<dyn ChildKiller + Send + Sync>,
 }
 
 impl PtySession {
@@ -137,7 +146,7 @@ impl PtySession {
     ///
     /// # Returns
     ///
-    /// 成功した場合は起動した [`PtySession`]. 疑似端末の作成かプログラムの起動に失敗した場合は, 理由の文字列.
+    /// 成功した場合は起動した [`PtySession`]. 疑似端末の作成かプログラムの起動に失敗した場合は, [`PtyError`].
     pub fn spawn<O, E>(
         shell: &Shell,
         cwd: Option<&Path>,
@@ -145,61 +154,27 @@ impl PtySession {
         cols: u16,
         on_output: O,
         on_exit: E,
-    ) -> Result<Self, String>
+    ) -> Result<Self, PtyError>
     where
         O: Fn(String) + Send + 'static,
         E: FnOnce() + Send + 'static,
     {
-        let pair = native_pty_system()
-            .openpty(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(describe("疑似端末を作れない"))?;
-        let program = &shell.program;
-        let mut command = CommandBuilder::new(program);
-        command.args(&shell.args);
-        command.env("TERM", "xterm-256color");
-        for (name, value) in &shell.env {
-            command.env(name, value);
-        }
-        if let Some(cwd) = cwd {
-            command.cwd(cwd);
-        }
-        let mut child = pair
-            .slave
-            .spawn_command(command)
-            .map_err(|e| format!("プログラムを起動できない ({program}): {e}"))?;
-        let killer = child.clone_killer();
-        // 子プロセスの側の端末を手元で閉じないと, 子の終了を, 読み取りが検知できない
-        drop(pair.slave);
-        let mut reader = pair
-            .master
-            .try_clone_reader()
-            .map_err(describe("出力を読めない"))?;
-        let writer = pair
-            .master
-            .take_writer()
-            .map_err(describe("入力を書けない"))?;
+        let opened = backend::open(shell, cwd, rows, cols)?;
+        let (control, writer, wait) = (opened.control, opened.writer, opened.wait);
+        let mut reader = opened.reader;
         // 終了の知らせは, 読み取りの終わりと, プロセスの終了の, 早いほうで 1 回だけ出す.
         // Windows (ConPTY) は, プロセスが終わっても, 疑似端末を閉じるまで読み取りが終わらないので, プロセスの終了も待つ.
         let on_exit = Arc::new(Mutex::new(Some(on_exit)));
         let exit_after_wait = Arc::clone(&on_exit);
         thread::spawn(move || {
-            // 待てなかったとき (失敗) も, プロセスはもう扱えないので, 終了として知らせる.
-            let _ = child.wait();
+            wait();
             notify_exit(&exit_after_wait);
         });
         thread::spawn(move || {
             let mut buffer = [0u8; READ_BUFFER_BYTES];
             let mut pending = Vec::new();
             // 読み取りの失敗 (子プロセスの終了を含む) は, 出力の終わりとして扱う
-            while let Ok(read) = reader.read(&mut buffer) {
-                if read == 0 {
-                    break;
-                }
+            while let Ok(read @ 1..) = reader.read(&mut buffer) {
                 let text = decode_utf8(&mut pending, &buffer[..read]);
                 if !text.is_empty() {
                     on_output(text);
@@ -207,11 +182,7 @@ impl PtySession {
             }
             notify_exit(&on_exit);
         });
-        Ok(Self {
-            master: pair.master,
-            writer,
-            killer,
-        })
+        Ok(Self { control, writer })
     }
 
     /// 疑似端末に文字列を書き込みます (キー入力の送信).
@@ -222,12 +193,12 @@ impl PtySession {
     ///
     /// # Returns
     ///
-    /// 成功した場合は [`Ok`]. 書き込みに失敗した場合は, 理由の文字列.
-    pub fn write(&mut self, data: &str) -> Result<(), String> {
+    /// 成功した場合は [`Ok`]. 書き込みに失敗した場合は, [`PtyError::Write`].
+    pub fn write(&mut self, data: &str) -> Result<(), PtyError> {
         self.writer
             .write_all(data.as_bytes())
             .and_then(|()| self.writer.flush())
-            .map_err(describe("入力を書けない"))
+            .map_err(|e| PtyError::Write(e.into()))
     }
 
     /// 疑似端末の大きさを変えます.
@@ -239,22 +210,14 @@ impl PtySession {
     ///
     /// # Returns
     ///
-    /// 成功した場合は [`Ok`]. 失敗した場合は, 理由の文字列.
-    pub fn resize(&self, rows: u16, cols: u16) -> Result<(), String> {
-        self.master
-            .resize(PtySize {
-                rows,
-                cols,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .map_err(describe("大きさを変えられない"))
+    /// 成功した場合は [`Ok`]. 失敗した場合は, [`PtyError::Resize`].
+    pub fn resize(&self, rows: u16, cols: u16) -> Result<(), PtyError> {
+        self.control.resize(rows, cols).map_err(PtyError::Resize)
     }
 
     /// 疑似端末の中のプロセスを終了します. すでに終了していても, エラーにしません.
     pub fn kill(&mut self) {
-        // 終了済みのプロセスへの kill は失敗するが, 目的 (終わっていること) は満たされている
-        let _ = self.killer.kill();
+        self.control.kill();
     }
 }
 
@@ -287,11 +250,11 @@ impl PtyState {
     ///
     /// # Returns
     ///
-    /// 成功した場合は [`Ok`]. 疑似端末が無いか, 書き込みに失敗した場合は, 理由の文字列.
-    pub fn write(&self, id: u32, data: &str) -> Result<(), String> {
+    /// 成功した場合は [`Ok`]. 疑似端末が無いか, 書き込みに失敗した場合は, [`PtyError`].
+    pub fn write(&self, id: u32, data: &str) -> Result<(), PtyError> {
         self.lock()
             .get_mut(&id)
-            .ok_or_else(|| format!("疑似端末が起動していない: {id}"))?
+            .ok_or(PtyError::NotRunning { id })?
             .write(data)
     }
 
@@ -305,11 +268,11 @@ impl PtyState {
     ///
     /// # Returns
     ///
-    /// 成功した場合は [`Ok`]. 疑似端末が無いか, 失敗した場合は, 理由の文字列.
-    pub fn resize(&self, id: u32, rows: u16, cols: u16) -> Result<(), String> {
+    /// 成功した場合は [`Ok`]. 疑似端末が無いか, 失敗した場合は, [`PtyError`].
+    pub fn resize(&self, id: u32, rows: u16, cols: u16) -> Result<(), PtyError> {
         self.lock()
             .get(&id)
-            .ok_or_else(|| format!("疑似端末が起動していない: {id}"))?
+            .ok_or(PtyError::NotRunning { id })?
             .resize(rows, cols)
     }
 
