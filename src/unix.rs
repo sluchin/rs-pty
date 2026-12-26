@@ -96,6 +96,11 @@ fn prepare_child(descriptors: libc::c_int) -> io::Result<()> {
 fn start(shell: &Shell, cwd: Option<&Path>, slave: &OwnedFd) -> io::Result<Child> {
     let mut command = Command::new(&shell.program);
     command.args(&shell.args);
+    crate::appimage::restore_environment(
+        &mut command,
+        &std::env::vars_os().collect::<Vec<_>>(),
+        std::env::current_exe().ok().as_deref(),
+    );
     command.env("TERM", "xterm-256color");
     command.env(
         "SHELL",

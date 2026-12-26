@@ -2,6 +2,8 @@
 //!
 //! rs-terminal と rs-editor が共通で使う. Tauri のランタイムには依存しない.
 
+#[cfg(unix)]
+mod appimage;
 /// 疑似端末とシェルの失敗の型.
 pub mod error;
 #[cfg(windows)]

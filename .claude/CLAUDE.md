@@ -6,6 +6,7 @@ rs-pty は、疑似端末 (PTY) の起動と、起動するシェルの決定を
 
 - `src/pty.rs`: 疑似端末の共通部分。Tauri に依存しない。
 - `src/unix.rs`: Linux と macOS の疑似端末 (`libc`)。`src/portable.rs`: Windows の疑似端末 (`portable-pty`。カバレッジの計測外)。
+- `src/appimage.rs`: AppImage のアプリが足した環境変数を、端末の中のシェルに引き継がせない処理。
 - `src/error.rs`: 失敗の型。理由は、OS のエラー番号を優先する。文は英語 (アプリが訳す)。
 - `src/shell.rs`: 起動するシェルの決定。ファイルと環境変数の調べ方は、関数で渡して、テストする。
 - `tests/unit/test_pty.rs`: `pty.rs` の単体テスト (`#[path]` の子モジュールとして組み込む)。`tests/test_shell.rs`: 結合テスト。
