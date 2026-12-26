@@ -268,3 +268,43 @@ fn test_spawn_passes_the_extra_environment() {
     .expect("spawn");
     wait_for(&out_rx, "from-env");
 }
+
+/// 書き込みに失敗する書き込み先.
+struct Broken;
+
+impl Write for Broken {
+    fn write(&mut self, _data: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::Error::other("broken pipe"))
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// 何もしない本体側.
+struct Idle;
+
+impl Control for Idle {
+    fn resize(&self, _rows: u16, _cols: u16) -> Result<(), Cause> {
+        Err(Cause::Other("closed".to_string()))
+    }
+
+    fn kill(&mut self) {}
+}
+
+#[test]
+fn test_write_and_resize_failures_are_typed() {
+    let mut session = PtySession {
+        control: Box::new(Idle),
+        writer: Box::new(Broken),
+    };
+    let cause = |text: &str| Cause::Other(text.to_string());
+    assert_eq!(
+        session.write("a"),
+        Err(PtyError::Write(cause("broken pipe")))
+    );
+    assert_eq!(session.resize(1, 1), Err(PtyError::Resize(cause("closed"))));
+    session.kill();
+    assert!(Broken.flush().is_ok());
+}
