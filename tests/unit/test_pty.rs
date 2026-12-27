@@ -297,7 +297,9 @@ impl Control for Idle {
 fn test_write_and_resize_failures_are_typed() {
     let mut session = PtySession {
         control: Box::new(Idle),
-        writer: Box::new(Broken),
+        writer: PtyWriter {
+            inner: Arc::new(Mutex::new(Box::new(Broken))),
+        },
     };
     let cause = |text: &str| Cause::Other(text.to_string());
     assert_eq!(
@@ -307,4 +309,28 @@ fn test_write_and_resize_failures_are_typed() {
     assert_eq!(session.resize(1, 1), Err(PtyError::Resize(cause("closed"))));
     session.kill();
     assert!(Broken.flush().is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_resize_and_kill_work_while_a_write_is_blocked() {
+    // 入力を読まないプログラム
+    let (mut session, out_rx, exit_rx) =
+        spawn_collecting("/bin/sh", &["-c", "stty raw -echo; echo ready; sleep 30"]);
+    wait_for(&out_rx, "ready");
+    let writer = session.writer();
+    let (done_tx, done_rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done_tx.send(writer.write(&"a".repeat(1_000_000)));
+    });
+    assert!(done_rx.recv_timeout(Duration::from_millis(500)).is_err());
+    session.resize(40, 100).expect("resize");
+    session.kill();
+    exit_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("kill のあとに終了が通知される");
+    let written = done_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("終了のあとに書き込みが戻る");
+    assert!(written.is_err());
 }

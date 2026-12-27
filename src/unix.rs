@@ -1,13 +1,15 @@
 //! Linux と macOS の疑似端末. 失敗の理由を, OS のエラー番号で返します.
 
 use std::fs::File;
-use std::io;
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 use crate::error::{Cause, PtyError};
 use crate::pty::{Control, Opened};
@@ -15,6 +17,8 @@ use crate::shell::Shell;
 
 /// 子プロセスに引き継がせないように調べる, ファイル記述子の上限.
 const MAX_DESCRIPTORS: libc::c_long = 65_536;
+/// 書けないときに, 終了したかを調べ直す間隔 (ミリ秒).
+const WRITE_POLL_MILLIS: libc::c_int = 100;
 
 /// libc の関数の戻り値が失敗 (-1) なら, `errno` を理由にします.
 fn check(result: libc::c_int) -> Result<(), Cause> {
@@ -38,6 +42,71 @@ fn window_size(rows: u16, cols: u16) -> libc::winsize {
 fn close_on_exec(fd: &OwnedFd) -> Result<(), Cause> {
     // SAFETY: 開いているファイル記述子に, フラグを付けるだけ
     check(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) })
+}
+
+/// 読み書きで待たされないようにします.
+fn set_nonblocking(file: &File) -> Result<(), Cause> {
+    // SAFETY: 開いているファイル記述子の, フラグを調べるだけ
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    check(flags)?;
+    // SAFETY: 調べたフラグに, 1 つ足すだけ
+    check(unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) })
+}
+
+/// 読み書きできるようになるまで, 長くても `millis` ミリ秒待ちます (-1 なら, 限りなく).
+fn wait_ready(file: &File, events: libc::c_short, millis: libc::c_int) {
+    let mut poll = libc::pollfd {
+        fd: file.as_raw_fd(),
+        events,
+        revents: 0,
+    };
+    // SAFETY: 有効な 1 つの要素を渡す. 失敗しても, 読み書きをやり直すだけ
+    unsafe { libc::poll(&mut poll, 1, millis) };
+}
+
+/// 本体側の, 読み取りと書き込み.
+///
+/// Linux は, 端末側がすべて閉じても, 書き込みを待っているスレッドを起こさないことがある.
+/// そのため, 本体側は待たない設定にして, ここで待つ.
+struct Stream {
+    file: File,
+    /// プロセスが終了したか, 終了させたか.
+    closed: Arc<AtomicBool>,
+}
+
+impl Read for Stream {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        loop {
+            match self.file.read(buffer) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    wait_ready(&self.file, libc::POLLIN, -1);
+                }
+                result => return result,
+            }
+        }
+    }
+}
+
+impl Write for Stream {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        loop {
+            match self.file.write(data) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    if self.closed.load(Ordering::SeqCst) {
+                        return Err(io::Error::from_raw_os_error(libc::EIO));
+                    }
+                    wait_ready(&self.file, libc::POLLOUT, WRITE_POLL_MILLIS);
+                    // 端末側が閉じていると, すぐに戻るので, 繰り返しを抑える
+                    thread::sleep(Duration::from_millis(1));
+                }
+                result => return result,
+            }
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// 疑似端末を作って, (本体側, 端末側) を返します.
@@ -130,6 +199,8 @@ struct Master {
     pid: libc::pid_t,
     /// プロセスの終了を待ち終えたか (終えたあとの番号は, ほかのプロセスのものになりうる).
     reaped: Arc<AtomicBool>,
+    /// 書き込みを打ち切るか ([`Stream`] と共有する).
+    closed: Arc<AtomicBool>,
 }
 
 impl Control for Master {
@@ -140,6 +211,7 @@ impl Control for Master {
     }
 
     fn kill(&mut self) {
+        self.closed.store(true, Ordering::SeqCst);
         if !self.reaped.load(Ordering::SeqCst) {
             // SAFETY: 待ち終えていない子プロセスに, シグナルを送る
             unsafe { libc::kill(self.pid, libc::SIGHUP) };
@@ -162,6 +234,8 @@ pub(crate) fn open(
 ) -> Result<Opened, PtyError> {
     let (master, slave) = open_pair(rows, cols).map_err(PtyError::Open)?;
     let master = File::from(master);
+    // 写しは, 同じ設定を使う
+    set_nonblocking(&master).map_err(PtyError::Open)?;
     let reader = master.try_clone().map_err(|e| PtyError::Read(e.into()))?;
     let writer = master.try_clone().map_err(|e| PtyError::Write(e.into()))?;
     let mut child = start(shell, cwd, &slave).map_err(|e| PtyError::Spawn {
@@ -169,7 +243,14 @@ pub(crate) fn open(
         cause: e.into(),
     })?;
     let reaped = Arc::new(AtomicBool::new(false));
+    let closed = Arc::new(AtomicBool::new(false));
+    let stream = |file| Stream {
+        file,
+        closed: Arc::clone(&closed),
+    };
+    let (reader, writer) = (stream(reader), stream(writer));
     let control = Master {
+        closed: Arc::clone(&closed),
         file: master,
         pid: child.id() as libc::pid_t,
         reaped: Arc::clone(&reaped),
@@ -182,6 +263,7 @@ pub(crate) fn open(
             // 待てなかったとき (失敗) も, プロセスはもう扱えないので, 終了として扱う
             let _ = child.wait();
             reaped.store(true, Ordering::SeqCst);
+            closed.store(true, Ordering::SeqCst);
         }),
     })
 }

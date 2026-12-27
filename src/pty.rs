@@ -122,12 +122,43 @@ fn notify_exit<E: FnOnce()>(on_exit: &Mutex<Option<E>>) {
     }
 }
 
+/// 疑似端末への書き込み側. 写しは, 同じ書き込み側を使います.
+///
+/// 中のプログラムが入力を読まないと, 書き込みは戻りません. 画面を止めたくないアプリは,
+/// これを別のスレッドに渡して書きます. その間も, [`PtySession`] の大きさの変更と終了は使えます.
+#[derive(Clone)]
+pub struct PtyWriter {
+    inner: Arc<Mutex<Box<dyn Write + Send>>>,
+}
+
+impl PtyWriter {
+    /// 疑似端末に文字列を書き込みます.
+    ///
+    /// # Arguments
+    ///
+    /// * `data` - 書き込む文字列.
+    ///
+    /// # Returns
+    ///
+    /// 成功した場合は [`Ok`]. 書き込みに失敗した場合は, [`PtyError::Write`].
+    pub fn write(&self, data: &str) -> Result<(), PtyError> {
+        let mut writer = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        writer
+            .write_all(data.as_bytes())
+            .and_then(|()| writer.flush())
+            .map_err(|e| PtyError::Write(e.into()))
+    }
+}
+
 /// 起動した 1 つの疑似端末 (と, その中で動くプロセス).
 pub struct PtySession {
     /// 本体側の操作 (大きさの変更と, 終了).
     control: Box<dyn Control>,
     /// 疑似端末への書き込み側.
-    writer: Box<dyn Write + Send>,
+    writer: PtyWriter,
 }
 
 impl PtySession {
@@ -182,6 +213,9 @@ impl PtySession {
             }
             notify_exit(&on_exit);
         });
+        let writer = PtyWriter {
+            inner: Arc::new(Mutex::new(writer)),
+        };
         Ok(Self { control, writer })
     }
 
@@ -195,10 +229,12 @@ impl PtySession {
     ///
     /// 成功した場合は [`Ok`]. 書き込みに失敗した場合は, [`PtyError::Write`].
     pub fn write(&mut self, data: &str) -> Result<(), PtyError> {
-        self.writer
-            .write_all(data.as_bytes())
-            .and_then(|()| self.writer.flush())
-            .map_err(|e| PtyError::Write(e.into()))
+        self.writer.write(data)
+    }
+
+    /// 書き込み側を返します (別のスレッドで書くとき).
+    pub fn writer(&self) -> PtyWriter {
+        self.writer.clone()
     }
 
     /// 疑似端末の大きさを変えます.
