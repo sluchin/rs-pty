@@ -334,3 +334,64 @@ fn test_resize_and_kill_work_while_a_write_is_blocked() {
         .expect("終了のあとに書き込みが戻る");
     assert!(written.is_err());
 }
+
+#[cfg(unix)]
+#[test]
+fn test_state_is_not_stopped_by_a_program_that_reads_nothing() {
+    let (session, out_rx, exit_rx) =
+        spawn_collecting("/bin/sh", &["-c", "stty raw -echo; echo ready; sleep 30"]);
+    let state = PtyState::default();
+    state.replace(1, session);
+    wait_for(&out_rx, "ready");
+    let start = std::time::Instant::now();
+    state.write(1, &"a".repeat(1_000_000)).expect("write");
+    state.write(1, "b").expect("write");
+    state.resize(1, 40, 100).expect("resize");
+    state.stop(1);
+    assert!(start.elapsed() < Duration::from_secs(5));
+    exit_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("終了が通知される");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_state_keeps_the_order_of_a_large_input() {
+    let (session, out_rx, _exit_rx) = spawn_collecting(
+        "/bin/sh",
+        &[
+            "-c",
+            "stty raw -echo; echo ready; head -c 1000003 | tail -c 3; read a",
+        ],
+    );
+    let state = PtyState::default();
+    state.replace(1, session);
+    wait_for(&out_rx, "ready");
+    state.write(1, &"a".repeat(1_000_000)).expect("write");
+    state.write(1, "xyz").expect("write");
+    wait_for(&out_rx, "xyz");
+    state.stop(1);
+}
+
+#[test]
+fn test_state_reports_a_failed_write_on_the_next_one() {
+    let state = PtyState::default();
+    state.replace(
+        1,
+        PtySession {
+            control: Box::new(Idle),
+            writer: PtyWriter {
+                inner: Arc::new(Mutex::new(Box::new(Broken))),
+            },
+        },
+    );
+    // 書き込みは別のスレッドなので, 失敗が伝わるまで待つ
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let mut result = state.write(1, "a");
+    while result.is_ok() {
+        assert!(std::time::Instant::now() < deadline);
+        std::thread::yield_now();
+        result = state.write(1, "b");
+    }
+    assert!(matches!(result, Err(PtyError::Write(_))));
+}

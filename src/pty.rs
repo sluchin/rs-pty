@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -261,7 +262,15 @@ impl PtySession {
 #[derive(Default)]
 pub struct PtyState {
     /// 起動中の疑似端末.
-    sessions: Mutex<HashMap<u32, PtySession>>,
+    sessions: Mutex<HashMap<u32, Entry>>,
+}
+
+/// [`PtyState`] が持つ, 1 つの疑似端末.
+struct Entry {
+    /// 疑似端末.
+    session: PtySession,
+    /// 書き込みのスレッドへの送り先.
+    input: Sender<String>,
 }
 
 impl PtyState {
@@ -272,12 +281,17 @@ impl PtyState {
     /// * `id` - 疑似端末の ID.
     /// * `session` - 新しい疑似端末.
     pub fn replace(&self, id: u32, session: PtySession) {
-        if let Some(mut old) = self.lock().insert(id, session) {
-            old.kill();
+        // 読まないプログラムへの書き込みは戻らないので, 疑似端末ごとのスレッドで順に書く
+        let writer = session.writer();
+        let (input, queue) = channel::<String>();
+        // 書けなかったら終える. 以後の送りが失敗して, 呼び出し側に伝わる
+        thread::spawn(move || queue.iter().try_for_each(|data| writer.write(&data)));
+        if let Some(mut old) = self.lock().insert(id, Entry { session, input }) {
+            old.session.kill();
         }
     }
 
-    /// 指定した疑似端末に文字列を書き込みます.
+    /// 指定した疑似端末に文字列を書き込みます. 書き終わるのを待ちません (順に, 別のスレッドで書きます).
     ///
     /// # Arguments
     ///
@@ -286,12 +300,16 @@ impl PtyState {
     ///
     /// # Returns
     ///
-    /// 成功した場合は [`Ok`]. 疑似端末が無いか, 書き込みに失敗した場合は, [`PtyError`].
+    /// 成功した場合は [`Ok`]. 疑似端末が無いか, 前の書き込みに失敗していた場合は, [`PtyError`].
     pub fn write(&self, id: u32, data: &str) -> Result<(), PtyError> {
         self.lock()
-            .get_mut(&id)
+            .get(&id)
             .ok_or(PtyError::NotRunning { id })?
-            .write(data)
+            .input
+            .send(data.to_string())
+            .map_err(|_| {
+                PtyError::Write(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into())
+            })
     }
 
     /// 指定した疑似端末の大きさを変えます.
@@ -309,6 +327,7 @@ impl PtyState {
         self.lock()
             .get(&id)
             .ok_or(PtyError::NotRunning { id })?
+            .session
             .resize(rows, cols)
     }
 
@@ -318,13 +337,13 @@ impl PtyState {
     ///
     /// * `id` - 疑似端末の ID.
     pub fn stop(&self, id: u32) {
-        if let Some(mut session) = self.lock().remove(&id) {
-            session.kill();
+        if let Some(mut entry) = self.lock().remove(&id) {
+            entry.session.kill();
         }
     }
 
     /// 内部の錠を取ります. 他のスレッドが錠を持ったまま失敗していても, 中身をそのまま使います.
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u32, PtySession>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<u32, Entry>> {
         self.sessions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
